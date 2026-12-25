@@ -8,7 +8,7 @@ from typing import Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
-from app.adapters.crawler import crawl_specific_urls, get_crawler_provider
+from app.adapters.crawler import crawl_specific_urls, extract_emails_from_pdfs, get_crawler_provider
 from app.adapters.domain_utils import (
     detect_email_pattern,
     extract_domain_from_url,
@@ -19,7 +19,7 @@ from app.adapters.domain_utils import (
     normalize_person_name,
     split_person_name,
 )
-from app.adapters.search import run_search
+from app.adapters.search import run_search_with_status
 from app.adapters.verifier import verify_email
 from app.config import settings
 from app.database import SessionLocal
@@ -281,7 +281,31 @@ async def _process_job_async(job_id: int, run_search_enrichment: bool = False) -
             all_tech.update(pg.tech_signals)
         db.commit()
 
-        # Multi-source broader web search (SearXNG / Serper) + follow-up crawling of discovered pages
+        # Parse any publicly linked relevant PDFs (press kits, media kits, brochures, team bios)
+        discovered_pdfs = [u for pg in pages for u in (pg.pdf_links or [])]
+        if discovered_pdfs:
+            pdf_pages, pdf_logs = await extract_emails_from_pdfs(discovered_pdfs, canonical_domain, max_pdfs=2)
+            logs.extend(pdf_logs)
+            for ppg in pdf_pages:
+                pages.append(ppg)
+                psrc = Source(
+                    company_id=company.id,
+                    url=ppg.final_url,
+                    source_type="document",
+                    publisher_domain=extract_domain_from_url(ppg.final_url) or canonical_domain,
+                    page_title=ppg.title[:400],
+                    crawl_provider="pdf_pypdf",
+                    http_status=ppg.http_status,
+                    excerpt=ppg.text[:260],
+                    robots_allowed=True,
+                    content_hash=ppg.content_hash,
+                )
+                db.add(psrc)
+                db.flush()
+                url_to_source[ppg.final_url] = psrc
+            db.commit()
+
+        # Multi-source broader web search (SearXNG / Serper) + short-circuit cleanly if rate-limited
         all_search_results = []
         if run_search_enrichment:
             job.stage = "searching_public_web"
@@ -297,8 +321,14 @@ async def _process_job_async(job_id: int, run_search_enrichment: bool = False) -
             extra_site_urls: List[str] = []
             already_crawled = {p.final_url.rstrip("/") for p in pages}
 
-            for q in queries:
-                res = await run_search(q, max_results=settings.search_max_results)
+            for idx, q in enumerate(queries):
+                res, sr_status = await run_search_with_status(q, max_results=settings.search_max_results)
+                if idx == 0 and sr_status == "rate_limited":
+                    logs.append("SearXNG upstream engines temporarily rate-limited/throttled; continuing with Firecrawl + site data.")
+                    break
+                if idx == 0 and sr_status == "offline":
+                    logs.append("Web search offline; continuing with official-site crawl data.")
+                    break
                 for sr in res:
                     if sr.url in seen_sr_urls:
                         continue
@@ -707,11 +737,11 @@ async def _process_job_async(job_id: int, run_search_enrichment: bool = False) -
             conf = vr.contact_confidence
             if em_row.classification == "inferred":
                 if em_row.pattern_support_count >= 2:
-                    conf = min(conf, 62.0)
+                    conf = min(conf, 58.0)
                 elif em_row.pattern_support_count == 1:
-                    conf = min(conf, 48.0)
+                    conf = min(conf, 46.0)
                 else:
-                    conf = min(conf, 38.0)
+                    conf = min(conf, 36.0)
             em_row.verification_status = vr.final_status
             em_row.contact_confidence = conf
             em_row.last_checked_at = _utcnow()

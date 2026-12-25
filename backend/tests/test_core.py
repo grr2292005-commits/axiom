@@ -121,3 +121,13 @@ def test_verifier_disposable_and_invalid_syntax():
     disp = asyncio.run(verify_email("alice@mailinator.com"))
     assert disp.is_disposable is True
     assert disp.final_status == "risky"
+
+
+def test_junk_glued_emails_rejected():
+    from app.adapters.domain_utils import is_valid_candidate_email
+
+    assert is_valid_candidate_email("brandtlena@acme.comowner") is False
+    assert is_valid_candidate_email("responses.support@cal.com") is False
+    assert is_valid_candidate_email("questions.hello@linear.app") is False
+    assert is_valid_candidate_email("bu@resend.com") is True
+    assert is_valid_candidate_email("jill@drjillgross.com") is True

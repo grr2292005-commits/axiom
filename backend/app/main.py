@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.adapters.crawler import check_firecrawl_reachable
 from app.adapters.domain_utils import normalize_domain, normalize_person_name
 from app.adapters.llm import llm_adapter
-from app.adapters.search import check_searxng_reachable
+from app.adapters.search import check_searxng_reachable, get_searxng_health
 from app.adapters.verifier import verify_email
 from app.config import settings
 from app.database import SessionLocal, get_db, init_db
@@ -190,6 +190,7 @@ def _build_lookup_results(
         source_urls = list(dict.fromkeys([u for u in [emp_src.url if emp_src else None, em_src.url if em_src else None] if u]))
 
         latest_verif = best.verifications[0] if (best and best.verifications) else None
+        raw_v = (latest_verif.raw_result_json or {}) if latest_verif else {}
         verif_detail = (
             {
                 "syntax_ok": latest_verif.syntax_ok,
@@ -199,14 +200,36 @@ def _build_lookup_results(
                 "is_disposable": latest_verif.is_disposable,
                 "smtp_status": latest_verif.smtp_status,
                 "catch_all_status": latest_verif.catch_all_status,
-                "has_spf": bool((latest_verif.raw_result_json or {}).get("has_spf")),
-                "has_dmarc": bool((latest_verif.raw_result_json or {}).get("has_dmarc")),
-                "limitation": str((latest_verif.raw_result_json or {}).get("limitation") or ""),
+                "has_spf": bool(raw_v.get("has_spf")),
+                "has_dmarc": bool(raw_v.get("has_dmarc")),
+                "dmarc_policy": str(raw_v.get("dmarc_policy") or ""),
+                "verified_checks": list(raw_v.get("verified_checks") or []),
+                "unverified_checks": list(raw_v.get("unverified_checks") or []),
+                "limitation": str(raw_v.get("limitation") or ""),
                 "checked_at": latest_verif.checked_at.isoformat(),
             }
             if latest_verif
             else None
         )
+
+        # Clear human-readable quality explanation (why this contact IS or IS NOT high quality)
+        is_dm = emp.seniority in ("executive", "department_head") or (qs and qs.authority_score >= 70)
+        if best and best.is_suppressed:
+            quality_reason = "Suppressed — do not contact."
+        elif best and best.is_role_address:
+            quality_reason = "Not high quality: Generic role inbox only — not a personal decision-maker email."
+        elif best and best.classification == "discovered" and is_dm:
+            quality_reason = "High quality: Decision-maker with directly discovered personal email."
+        elif best and best.classification == "discovered":
+            quality_reason = "Direct discovered personal email; lower decision-making authority."
+        elif best and best.classification == "inferred" and is_dm:
+            quality_reason = f"Medium-high: Decision-maker with evidence-backed inferred email ({best.pattern_used}, {best.pattern_support_count} sample(s))."
+        elif best and best.classification == "inferred":
+            quality_reason = f"Inferred pattern candidate ({best.pattern_used}) — not directly observed."
+        elif is_dm:
+            quality_reason = "High-authority decision-maker, but no personal email confirmed on public pages yet."
+        else:
+            quality_reason = "Limited authority and no personal email discovered."
 
         match_kind, match_score = _match_person_query(person.full_name, person_name or "")
         if match_kind:
@@ -224,6 +247,7 @@ def _build_lookup_results(
             "email_type": e_type,
             "is_role_address": best.is_role_address if best else False,
             "is_high_quality_contact": bool(best and not best.is_role_address and not best.is_suppressed and best.classification in ("discovered", "inferred")),
+            "quality_reason": quality_reason,
             "pattern_used": best.pattern_used if best else "",
             "pattern_support_count": best.pattern_support_count if best else 0,
             "verification_status": v_status,
@@ -483,12 +507,17 @@ def health():
 async def system_status():
     fc_ok = await check_firecrawl_reachable()
     sx_ok = await check_searxng_reachable()
+    sx_health = get_searxng_health()
     llm_ok = await llm_adapter.check_local_reachable()
     llm_snap = llm_adapter.status_snapshot(reachable=llm_ok)
 
     notes = []
     if not fc_ok:
         notes.append("Firecrawl (3002) is not reachable; using built-in robots.txt-compliant HTTP crawler.")
+    if sx_ok and sx_health.get("state") == "rate_limited":
+        notes.append(f"SearXNG (8080) is running, but {sx_health.get('detail') or 'upstream engines are temporarily rate-limited'}.")
+    elif not sx_ok and not settings.serper_api_key:
+        notes.append("SearXNG (8080) is offline; using official-site crawling (Firecrawl + HTTP + PDF).")
     if llm_snap["llm_state"] == "idle_unloaded":
         notes.append(
             f"Local Qwen LLM ({llm_snap['llm_model_file']}) is ready on-demand and currently unloaded to save VRAM/RAM. Auto-unloads after {llm_snap['llm_idle_unload_seconds']}s idle."
@@ -499,8 +528,7 @@ async def system_status():
         )
     elif not settings.openrouter_api_key:
         notes.append("No local instruct GGUF model found; using JSON-LD + deterministic heuristic extractor.")
-    if not settings.enable_smtp_probe:
-        notes.append("Conservative SMTP probing is OFF by default (MX/DNS/disposable/role checks active).")
+    notes.append("Laptop mode: outbound TCP port 25 is typically blocked by ISPs — Axiom scores deliverability using Syntax, Disposable, Role, DNS/MX, Provider, SPF, and DMARC signals transparently.")
 
     return SystemStatusOut(
         database="sqlite" if settings.database_url.startswith("sqlite") else "postgresql",
@@ -518,6 +546,9 @@ async def system_status():
         notes=notes,
         extras={
             **llm_snap,
+            "searxng_state": sx_health.get("state") if sx_ok else "offline",
+            "searxng_detail": sx_health.get("detail") or "",
+            "pdf_extraction_enabled": True,
             "max_pages_per_domain": settings.crawl_max_pages_per_domain,
             "respect_robots": settings.crawl_respect_robots,
             "allow_single_sample_inference": settings.allow_single_sample_inference,

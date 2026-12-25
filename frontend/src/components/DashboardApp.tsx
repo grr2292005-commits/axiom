@@ -200,7 +200,19 @@ export function DashboardApp() {
           <div className="font-mono uppercase tracking-wider text-[10px] text-zinc-500 px-1">Runtime</div>
           <div className="rounded-lg border border-border bg-canvas/70 p-2.5 space-y-1.5">
             <StatusDot label="Crawler" value={system?.firecrawl_reachable ? "Firecrawl" : "HTTP robots"} ok={true} />
-            <StatusDot label="Search" value={system?.searxng_reachable ? "SearXNG" : system?.serper_configured ? "Serper" : "Off"} ok={Boolean(system?.searxng_reachable || system?.serper_configured)} />
+            <StatusDot
+              label="Search"
+              value={
+                system?.extras?.searxng_state === "rate_limited"
+                  ? "Throttled"
+                  : system?.searxng_reachable
+                  ? "SearXNG"
+                  : system?.serper_configured
+                  ? "Serper"
+                  : "Offline"
+              }
+              ok={Boolean((system?.searxng_reachable && system?.extras?.searxng_state !== "rate_limited") || system?.serper_configured)}
+            />
             <StatusDot
               label="LLM"
               value={
@@ -570,7 +582,16 @@ export function DashboardApp() {
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
                     <DiagPill label="Database" value={system.database} />
                     <DiagPill label="Crawler (3002)" value={system.crawler_default} />
-                    <DiagPill label="Search (8080)" value={system.searxng_reachable ? "SearXNG live" : "Offline"} />
+                    <DiagPill
+                      label="Search (8080)"
+                      value={
+                        system.extras?.searxng_state === "rate_limited"
+                          ? "SearXNG (throttled)"
+                          : system.searxng_reachable
+                          ? "SearXNG live"
+                          : "Offline"
+                      }
+                    />
                     <DiagPill
                       label="Local LLM (8090)"
                       value={

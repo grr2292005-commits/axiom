@@ -14,7 +14,7 @@ import dns.resolver
 from app.adapters.domain_utils import is_role_address
 from app.config import settings
 
-# Expanded curated list of common disposable/temporary email domains (versioned locally)
+# Curated disposable/temporary email domains (versioned locally)
 DISPOSABLE_DOMAINS = {
     "mailinator.com", "guerrillamail.com", "10minutemail.com", "tempmail.com",
     "temp-mail.org", "throwawaymail.com", "yopmail.com", "trashmail.com",
@@ -49,9 +49,9 @@ SYNTAX_REGEX = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._%+\-]{0,62}@[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?)*\.[A-Za-z]{2,18}$"
 )
 
-# Short-lived cache when outbound TCP port 25 is blocked on the host network (prevents stalling batches)
 _PORT25_BLOCKED_UNTIL: float = 0.0
-_DOMAIN_PROBE_CACHE: Dict[str, Tuple[str, str, float]] = {}  # domain -> (catch_all_status, note, ts)
+_DOMAIN_PROBE_CACHE: Dict[str, Tuple[str, float]] = {}
+_DOMAIN_DNS_CACHE: Dict[str, Tuple[tuple, float]] = {}
 
 
 @dataclass
@@ -68,7 +68,7 @@ class VerificationResult:
     external_status: str = ""
     final_status: str = "unknown"  # valid_looking|invalid|risky|catch_all|unknown
     contact_confidence: float = 0.0
-    provider: str = "axiom_verifier_v2"
+    provider: str = "axiom_laptop_verifier_v3"
     raw_result: Dict = field(default_factory=dict)
 
 
@@ -105,8 +105,12 @@ def _detect_mail_provider(mx_hosts: List[str]) -> str:
     return "Custom / Other" if mx_hosts else ""
 
 
-def _resolve_dns_and_mx(domain: str) -> tuple[bool, bool, bool, List[str], bool, bool, str]:
-    """Return (dns_ok, mx_ok, is_null_mx, mx_records, has_spf, has_dmarc, note)."""
+def _resolve_dns_and_mx(domain: str) -> tuple[bool, bool, bool, List[str], bool, bool, str, str, str]:
+    """Return (dns_ok, mx_ok, is_null_mx, mx_records, has_spf, has_dmarc, dmarc_policy, spf_summary, note)."""
+    cached = _DOMAIN_DNS_CACHE.get(domain)
+    if cached and (time.time() - cached[1]) < 600:
+        return cached[0]
+
     resolver = dns.resolver.Resolver()
     resolver.lifetime = settings.dns_timeout_seconds
     resolver.timeout = settings.dns_timeout_seconds
@@ -117,17 +121,18 @@ def _resolve_dns_and_mx(domain: str) -> tuple[bool, bool, bool, List[str], bool,
     mx_records: List[str] = []
     has_spf = False
     has_dmarc = False
+    dmarc_policy = ""
+    spf_summary = ""
     note = ""
 
     try:
         mx_ans = resolver.resolve(domain, "MX")
         sorted_mx = sorted(mx_ans, key=lambda r: int(r.preference))
-        # RFC 7505 Null MX check: single MX record pointing to "." with preference 0 means domain accepts NO mail
         if len(sorted_mx) == 1 and str(sorted_mx[0].exchange).strip() == "." and int(sorted_mx[0].preference) == 0:
             is_null_mx = True
             dns_ok = True
             mx_ok = False
-            note = "RFC 7505 Null MX (domain explicitly rejects all email)"
+            note = "RFC 7505 Null MX (domain explicitly accepts no email)"
         else:
             mx_records = [str(r.exchange).rstrip(".").lower() for r in sorted_mx if str(r.exchange).rstrip(".")]
             if mx_records:
@@ -148,42 +153,51 @@ def _resolve_dns_and_mx(domain: str) -> tuple[bool, bool, bool, List[str], bool,
             except Exception:
                 continue
 
-    # SPF / DMARC TXT signals (bonus domain deliverability & legitimacy indicators)
     if dns_ok and not is_null_mx:
         try:
             for r in resolver.resolve(domain, "TXT"):
-                txt = "".join(part.decode("utf-8", errors="ignore") if isinstance(part, bytes) else str(part) for part in r.strings)
+                txt = "".join(
+                    part.decode("utf-8", errors="ignore") if isinstance(part, bytes) else str(part)
+                    for part in r.strings
+                )
                 if txt.lower().startswith("v=spf1"):
                     has_spf = True
+                    spf_summary = txt[:160]
                     break
         except Exception:
             pass
         try:
             for r in resolver.resolve(f"_dmarc.{domain}", "TXT"):
-                txt = "".join(part.decode("utf-8", errors="ignore") if isinstance(part, bytes) else str(part) for part in r.strings)
+                txt = "".join(
+                    part.decode("utf-8", errors="ignore") if isinstance(part, bytes) else str(part)
+                    for part in r.strings
+                )
                 if txt.lower().startswith("v=dmarc1"):
                     has_dmarc = True
+                    pm = re.search(r"\bp=([a-zA-Z]+)", txt)
+                    dmarc_policy = pm.group(1).lower() if pm else ""
                     break
         except Exception:
             pass
 
-    return dns_ok, mx_ok, is_null_mx, mx_records, has_spf, has_dmarc, note
+    result = (dns_ok, mx_ok, is_null_mx, mx_records, has_spf, has_dmarc, dmarc_policy, spf_summary, note)
+    _DOMAIN_DNS_CACHE[domain] = (result, time.time())
+    return result
 
 
 def _smtp_rcpt_probe(email: str, mx_hosts: List[str]) -> tuple[str, str, dict]:
-    """Conservative RCPT TO probe WITHOUT sending mail (never issues DATA) + catch-all detection."""
+    """Conservative RCPT TO probe WITHOUT sending mail. Short-circuits quickly if port 25 is blocked."""
     global _PORT25_BLOCKED_UNTIL
     now = time.time()
     if now < _PORT25_BLOCKED_UNTIL:
         return "blocked", "unknown", {
             "reason": "outbound_port_25_blocked",
-            "note": "Outbound TCP port 25 is blocked on this host/ISP; MX records validated, individual mailbox unconfirmed.",
+            "note": "Port 25 blocked on this laptop/ISP; relying on DNS/MX/SPF/DMARC signals.",
         }
 
     domain = email.split("@", 1)[1]
     raw: dict = {"mx_tried": []}
-    timeout = min(max(3, settings.smtp_timeout_seconds), 6)
-
+    timeout = min(max(3, settings.smtp_timeout_seconds), 5)
     random_local = "axiom-probe-" + "".join(random.choices(string.ascii_lowercase + string.digits, k=11))
     fake_email = f"{random_local}@{domain}"
 
@@ -192,18 +206,17 @@ def _smtp_rcpt_probe(email: str, mx_hosts: List[str]) -> tuple[str, str, dict]:
         try:
             with smtplib.SMTP(mx_host, 25, timeout=timeout) as smtp:
                 smtp.ehlo("axiom.local")
-                mail_code, _mail_msg = smtp.mail(settings.smtp_from_address)
+                mail_code, _ = smtp.mail(settings.smtp_from_address)
                 raw["mail_code"] = mail_code
                 if mail_code >= 400:
                     return "blocked", "unknown", raw
 
-                # 1) Catch-all probe using random non-existent address (cached per domain for 10 min)
                 cached = _DOMAIN_PROBE_CACHE.get(domain)
-                if cached and (now - cached[2]) < 600:
+                if cached and (now - cached[1]) < 600:
                     catch_all = cached[0]
                     raw["catch_all_cached"] = True
                 else:
-                    fake_code, _fake_msg = smtp.rcpt(fake_email)
+                    fake_code, _ = smtp.rcpt(fake_email)
                     raw["catch_all_probe_code"] = fake_code
                     if fake_code in (250, 251):
                         catch_all = "yes"
@@ -211,16 +224,14 @@ def _smtp_rcpt_probe(email: str, mx_hosts: List[str]) -> tuple[str, str, dict]:
                         catch_all = "no"
                     else:
                         catch_all = "unknown"
-                    _DOMAIN_PROBE_CACHE[domain] = (catch_all, "", now)
+                    _DOMAIN_PROBE_CACHE[domain] = (catch_all, now)
 
-                # Reset before probing the target address (never send DATA!)
                 try:
                     smtp.rset()
                     smtp.mail(settings.smtp_from_address)
                 except Exception:
                     pass
 
-                # 2) Target mailbox RCPT TO probe (no DATA sent)
                 code, msg = smtp.rcpt(email)
                 raw["rcpt_code"] = code
                 raw["rcpt_msg"] = msg.decode("utf-8", errors="ignore")[:200] if isinstance(msg, bytes) else str(msg)[:200]
@@ -234,9 +245,7 @@ def _smtp_rcpt_probe(email: str, mx_hosts: List[str]) -> tuple[str, str, dict]:
                 return "unknown", catch_all, raw
         except (TimeoutError, ConnectionRefusedError, OSError) as exc:
             raw["error"] = f"{type(exc).__name__}: {str(exc)[:140]}"
-            raw["note"] = "Outbound TCP port 25 blocked/unreachable on this host; individual mailbox acceptance cannot be verified directly."
-            # Short-circuit port 25 probes for 10 minutes so lookups stay fast
-            _PORT25_BLOCKED_UNTIL = time.time() + 600
+            _PORT25_BLOCKED_UNTIL = time.time() + 1800  # 30 min fast-skip on laptop networks
             return "blocked", "unknown", raw
         except smtplib.SMTPException as exc:
             raw["error"] = f"{type(exc).__name__}: {str(exc)[:140]}"
@@ -246,9 +255,12 @@ def _smtp_rcpt_probe(email: str, mx_hosts: List[str]) -> tuple[str, str, dict]:
 
 
 async def verify_email(email: str, classification: str = "discovered") -> VerificationResult:
-    """Run Axiom's multi-stage honest verification pipeline (syntax, disposable, role, DNS/MX/SPF/DMARC, conservative SMTP & catch-all)."""
+    """Axiom Laptop-Grade Verification: maximizes non-port-25 deliverability signals with full honesty."""
     addr = (email or "").strip().lower()
     syntax_ok = bool(SYNTAX_REGEX.match(addr)) and len(addr) <= 254 and ".." not in addr.split("@")[0]
+
+    verified_checks: List[str] = ["Syntax"]
+    unverified_checks: List[str] = []
 
     if not syntax_ok:
         return VerificationResult(
@@ -257,17 +269,36 @@ async def verify_email(email: str, classification: str = "discovered") -> Verifi
             mx_ok=False,
             final_status="invalid",
             contact_confidence=0.0,
-            raw_result={"reason": "invalid_syntax", "limitation": "Address failed RFC syntax validation."},
+            raw_result={
+                "verified_checks": verified_checks,
+                "unverified_checks": ["DNS", "MX", "SMTP", "Catch-all"],
+                "limitation": "Address failed RFC syntax validation.",
+            },
         )
 
     domain = addr.split("@", 1)[1]
     disposable = domain in DISPOSABLE_DOMAINS
     role_addr = is_role_address(addr)
+    verified_checks.extend(["Disposable list", "Role-address check"])
 
-    dns_ok, mx_ok, is_null_mx, mx_records, has_spf, has_dmarc, dns_note = await asyncio.to_thread(
-        _resolve_dns_and_mx, domain
-    )
+    (
+        dns_ok,
+        mx_ok,
+        is_null_mx,
+        mx_records,
+        has_spf,
+        has_dmarc,
+        dmarc_policy,
+        spf_summary,
+        dns_note,
+    ) = await asyncio.to_thread(_resolve_dns_and_mx, domain)
     mail_provider = _detect_mail_provider(mx_records)
+
+    verified_checks.extend(["DNS resolution", "MX / Null-MX"])
+    if has_spf:
+        verified_checks.append("SPF record")
+    if has_dmarc:
+        verified_checks.append(f"DMARC ({dmarc_policy or 'present'})")
 
     smtp_status = "skipped"
     catch_all_status = "not_checked"
@@ -275,63 +306,76 @@ async def verify_email(email: str, classification: str = "discovered") -> Verifi
 
     if settings.enable_smtp_probe and mx_ok and not disposable and not is_null_mx:
         if time.time() >= _PORT25_BLOCKED_UNTIL:
-            await asyncio.sleep(max(0.2, min(settings.smtp_delay_seconds, 1.0)))
+            await asyncio.sleep(max(0.2, min(settings.smtp_delay_seconds, 0.8)))
         smtp_status, catch_all_status, smtp_raw = await asyncio.to_thread(_smtp_rcpt_probe, addr, mx_records)
+        if smtp_status in ("accepted", "rejected", "greylisted"):
+            verified_checks.append("SMTP RCPT TO")
+        if catch_all_status in ("yes", "no"):
+            verified_checks.append("Catch-all probe")
 
-    # Determine honest final status & contact confidence (0..100)
+    if smtp_status in ("skipped", "blocked"):
+        unverified_checks.append("SMTP mailbox probe (port 25 blocked on this laptop)")
+        unverified_checks.append("Live catch-all detection (requires port 25)")
+
+    # Honest composite deliverability score (0..100) using available signals
     limitation = ""
     if is_null_mx:
         final_status = "invalid"
-        base_conf = 0.0
-        limitation = "Domain publishes an RFC 7505 Null MX record and does not accept email."
+        score = 0.0
+        limitation = "Domain publishes RFC 7505 Null MX and explicitly accepts no email."
     elif disposable:
         final_status = "risky"
-        base_conf = 18.0
+        score = 16.0
         limitation = "Temporary / disposable email domain detected."
     elif not dns_ok:
         final_status = "invalid"
-        base_conf = 5.0
+        score = 4.0
         limitation = f"Domain failed DNS resolution ({dns_note or 'NXDOMAIN'})."
     elif not mx_ok:
         final_status = "risky"
-        base_conf = 25.0
+        score = 22.0
         limitation = "Domain resolves, but has no MX mail-routing records."
     elif smtp_status == "rejected":
         final_status = "invalid"
-        base_conf = 8.0
-        limitation = "Mail server explicitly rejected RCPT TO for this recipient."
+        score = 8.0
+        limitation = "Mail server explicitly rejected RCPT TO for this address."
     elif catch_all_status == "yes":
         final_status = "catch_all"
-        base_conf = 54.0
-        limitation = "Domain is catch-all (accepts arbitrary recipients); individual mailbox existence cannot be confirmed via SMTP."
+        score = 54.0
+        limitation = "Domain is catch-all — individual mailbox existence cannot be verified via SMTP."
     elif smtp_status == "accepted" and catch_all_status == "no":
         final_status = "valid_looking"
-        base_conf = 94.0
-        limitation = "SMTP accepted RCPT TO and rejected a random probe (no mail was sent)."
+        score = 92.0
+        if has_spf:
+            score += 2.0
+        if has_dmarc:
+            score += 2.0
+        limitation = "Confirmed by live SMTP RCPT TO (no mail sent) on a non-catch-all server."
     elif smtp_status == "greylisted":
         final_status = "unknown"
-        base_conf = 52.0
-        limitation = "Mail server greylisted the probe; retry later."
-    elif smtp_status == "blocked":
-        final_status = "valid_looking"
-        base_conf = 76.0 if classification == "discovered" else 50.0
-        limitation = "MX valid, but outbound port 25 probe was blocked/refused; individual mailbox not directly confirmed."
+        score = 52.0
+        limitation = "Server greylisted the probe; retry later."
     else:
+        # Honest laptop-mode scoring (no port 25): transparent breakdown from MX + SPF + DMARC + provenance
         final_status = "valid_looking"
-        base_conf = 78.0 if classification == "discovered" else 50.0
-        limitation = "MX valid; SMTP probing disabled by config."
+        score = 58.0 if classification == "discovered" else 38.0
+        if mx_ok:
+            score += 10.0
+        if mail_provider in ("Google Workspace", "Microsoft 365", "Proton Mail", "Fastmail", "Zoho Mail", "Mimecast", "Proofpoint"):
+            score += 6.0
+        if has_spf:
+            score += 4.0
+        if has_dmarc:
+            score += 5.0 if dmarc_policy in ("reject", "quarantine") else 3.0
+        if len(mx_records) >= 2:
+            score += 2.0
+        limitation = "Domain mail infrastructure verified (MX/DNS/SPF/DMARC), but outbound port 25 is blocked on this network — individual mailbox existence cannot be SMTP-confirmed."
 
-    # Slight trust boost when SPF + DMARC are both properly published
-    if mx_ok and has_spf and has_dmarc and final_status == "valid_looking":
-        base_conf = min(96.0, base_conf + 2.0)
-
-    # Strict Axiom honesty rules:
-    # 1) Inferred addresses are ALWAYS capped below discovered addresses unless non-catch-all SMTP accepted
+    # Strict Axiom caps
     if classification == "inferred" and not (smtp_status == "accepted" and catch_all_status == "no"):
-        base_conf = min(base_conf, 60.0)
-    # 2) Generic role addresses are NEVER treated as high-quality decision-maker contacts
+        score = min(score, 58.0)
     if role_addr:
-        base_conf = min(base_conf, 34.0)
+        score = min(score, 32.0)
 
     raw_result = {
         "dns_note": dns_note,
@@ -339,7 +383,11 @@ async def verify_email(email: str, classification: str = "discovered") -> Verifi
         "mx_count": len(mx_records),
         "mail_provider": mail_provider,
         "has_spf": has_spf,
+        "spf_summary": spf_summary,
         "has_dmarc": has_dmarc,
+        "dmarc_policy": dmarc_policy,
+        "verified_checks": verified_checks,
+        "unverified_checks": unverified_checks,
         "disposable_list_version": "axiom-curated-2026-12 (105+ domains)",
         "smtp": smtp_raw,
         "limitation": limitation,
@@ -357,7 +405,7 @@ async def verify_email(email: str, classification: str = "discovered") -> Verifi
         smtp_status=smtp_status,
         catch_all_status=catch_all_status,
         final_status=final_status,
-        contact_confidence=round(min(100.0, max(0.0, base_conf)), 1),
-        provider="axiom_verifier_v2",
+        contact_confidence=round(min(100.0, max(0.0, score)), 1),
+        provider="axiom_laptop_verifier_v3",
         raw_result=raw_result,
     )

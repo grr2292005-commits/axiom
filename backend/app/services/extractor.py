@@ -185,7 +185,7 @@ def _extract_from_json_ld(pages: List[CrawledPage]) -> tuple[dict, List[Extracte
             return
 
         ntype = str(node.get("@type") or "").lower()
-        if any(k in ntype for k in ("organization", "corporation", "localbusiness", "company")):
+        if any(k in ntype for k in ("organization", "corporation", "localbusiness", "company", "contactpoint")):
             if node.get("name") and not company_hints.get("name"):
                 company_hints["name"] = str(node["name"])[:160]
             if node.get("description") and not company_hints.get("description"):
@@ -193,7 +193,12 @@ def _extract_from_json_ld(pages: List[CrawledPage]) -> tuple[dict, List[Extracte
             if node.get("email"):
                 em = str(node["email"]).replace("mailto:", "").strip().lower()
                 if "@" in em:
-                    emails.append(ExtractedEmail(address=em, source_url=page_url, extraction_method="json_ld", excerpt="JSON-LD Organization.email"))
+                    emails.append(ExtractedEmail(address=em, source_url=page_url, extraction_method="json_ld", excerpt="JSON-LD Organization/ContactPoint.email"))
+            cp = node.get("contactPoint")
+            cp_list = cp if isinstance(cp, list) else ([cp] if isinstance(cp, dict) else [])
+            for cp_item in cp_list:
+                if isinstance(cp_item, dict):
+                    walk({**cp_item, "@type": "ContactPoint"}, page_url)
             addr = node.get("address")
             if isinstance(addr, dict):
                 loc_parts = [addr.get("addressLocality"), addr.get("addressRegion"), addr.get("addressCountry")]
@@ -711,8 +716,8 @@ async def extract_company_and_people(
                 continue
             if local_clean in {f"{f}{l}", f"{f[0]}{l}", f"{f}{l[0]}", f"{l}{f}"}:
                 matched.append(p)
-            elif len(f) >= 3 and local_clean == f:
-                # Match first-name email when unique among extracted people OR solo owner
+            elif len(f) >= 2 and local_clean == f and f not in {"hi", "hr", "pr", "it", "ai", "go", "me", "us", "uk"}:
+                # Match unique exact first name (incl. 2-letter names like "bu@resend.com" -> Bu Kinoshita)
                 same_first = [x for x in merged_people if clean_domain_for_pattern(_split_name(x.full_name)[0]) == f]
                 if len(same_first) == 1:
                     matched.append(p)

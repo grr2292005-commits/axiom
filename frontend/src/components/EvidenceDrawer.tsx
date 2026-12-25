@@ -216,6 +216,25 @@ export function EvidenceDrawer({
                               MX: {em.verifications[0].mx_records.slice(0, 3).join(", ")}
                             </div>
                           )}
+                          {Array.isArray((em.verifications[0].raw_result as Record<string, unknown>)?.verified_checks) && (
+                            <div className="flex flex-wrap gap-1 pt-1">
+                              {((em.verifications[0].raw_result as Record<string, unknown>).verified_checks as string[]).map((chk) => (
+                                <span key={chk} className="rounded bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                  ✓ {chk}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {Array.isArray((em.verifications[0].raw_result as Record<string, unknown>)?.unverified_checks) &&
+                            ((em.verifications[0].raw_result as Record<string, unknown>).unverified_checks as string[]).length > 0 && (
+                              <div className="flex flex-wrap gap-1 pt-0.5">
+                                {((em.verifications[0].raw_result as Record<string, unknown>).unverified_checks as string[]).map((chk) => (
+                                  <span key={chk} className="rounded bg-zinc-800 border border-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                    — {chk}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                           {Boolean((em.verifications[0].raw_result as Record<string, unknown>)?.limitation) && (
                             <div className="font-sans text-[11px] text-amber-300/90 border-t border-border/50 pt-1.5">
                               {String((em.verifications[0].raw_result as Record<string, unknown>).limitation)}

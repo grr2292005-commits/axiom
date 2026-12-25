@@ -103,10 +103,17 @@ def is_valid_candidate_email(email: str) -> bool:
         return False
     if any(sub in e for sub in IGNORED_LOCAL_SUBSTRINGS):
         return False
-    # Reject sentence-glued false positives like "questions.hello@linear.app" or "email.info@..."
+    # Reject glued TLD artifacts like "brandtlena@acme.comowner" or "foo@bar.comcontact"
+    tld = domain.rsplit(".", 1)[-1]
+    if any(tld.startswith(prefix) and len(tld) > len(prefix) for prefix in ("com", "org", "net", "edu", "gov")):
+        return False
+    # Reject sentence-glued false positives like "questions.hello@linear.app" or "responses.support@cal.com"
     if "." in local:
         parts_l = local.split(".")
-        if len(parts_l) == 2 and parts_l[0] in {"questions", "email", "contact", "write", "reach", "send", "mail", "at", "via"} and parts_l[1] in ROLE_LOCAL_PARTS:
+        if len(parts_l) == 2 and parts_l[0] in {
+            "questions", "responses", "email", "contact", "write", "reach", "send",
+            "mail", "at", "via", "for", "more", "visit", "see", "help", "try",
+        } and parts_l[1] in ROLE_LOCAL_PARTS:
             return False
     # Filter obvious hash/uuid/asset strings (e.g., hex-only 20+ chars)
     if re.fullmatch(r"[0-9a-f]{16,}", local):

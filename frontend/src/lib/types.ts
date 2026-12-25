@@ -286,6 +286,7 @@ export interface LookupPerson {
   email_type: "discovered" | "inferred" | "unknown" | "suppressed";
   is_role_address: boolean;
   is_high_quality_contact?: boolean;
+  quality_reason?: string;
   pattern_used: string;
   pattern_support_count?: number;
   verification_status: string;
@@ -299,6 +300,9 @@ export interface LookupPerson {
     catch_all_status: string;
     has_spf: boolean;
     has_dmarc: boolean;
+    dmarc_policy?: string;
+    verified_checks?: string[];
+    unverified_checks?: string[];
     limitation: string;
     checked_at: string;
   } | null;

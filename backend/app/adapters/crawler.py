@@ -12,12 +12,17 @@ from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
+import io
 import httpx
 from bs4 import BeautifulSoup
 try:
     import trafilatura
 except Exception:
     trafilatura = None
+try:
+    from pypdf import PdfReader
+except Exception:
+    PdfReader = None
 
 from app.adapters.domain_utils import (
     extract_cloudflare_emails_from_html,
@@ -65,8 +70,17 @@ PRIORITY_PATHS = [
     "/contact.html",
     "/press",
     "/newsroom",
+    "/imprint",
+    "/impressum",
+    "/legal",
     "/careers",
 ]
+
+PDF_KEYWORDS = (
+    "press", "media", "kit", "brochure", "team", "leadership", "bio", "about",
+    "contact", "speaker", "staff", "directory", "deck", "overview", "profile",
+    "annual", "report", "whitepaper",
+)
 
 PRIORITY_LINK_KEYWORDS = (
     "about", "team", "leadership", "people", "founder", "executive", "management",
@@ -120,6 +134,7 @@ class CrawledPage:
     text_emails: List[str] = field(default_factory=list)
     json_ld: List[dict] = field(default_factory=list)
     internal_links: List[str] = field(default_factory=list)
+    pdf_links: List[str] = field(default_factory=list)
     social_links: Dict[str, str] = field(default_factory=dict)
     tech_signals: List[str] = field(default_factory=list)
     meta_description: str = ""
@@ -192,9 +207,11 @@ def _parse_html_metadata(url: str, html: str, canonical_domain: str) -> dict:
         except Exception:
             continue
 
-    # Internal links & social links
+    # Internal links, relevant PDF links & social links
     internal_links: List[str] = []
+    pdf_links: List[str] = []
     seen_links: Set[str] = set()
+    seen_pdfs: Set[str] = set()
     social_links: Dict[str, str] = {}
     for a in soup.find_all("a", href=True):
         href = str(a["href"]).strip()
@@ -214,13 +231,18 @@ def _parse_html_metadata(url: str, html: str, canonical_domain: str) -> dict:
                 if platform == "github" and parsed.path.strip("/").count("/") > 0:
                     continue
                 social_links[platform] = abs_url.split("?")[0].rstrip("/")
-        # Internal candidate links
+        # Internal candidate links & relevant PDFs
         link_domain = extract_domain_from_url(clean_url)
         if link_domain == canonical_domain and clean_url not in seen_links:
             path_l = parsed.path.lower()
+            link_text = a.get_text(" ", strip=True).lower()[:60]
+            if path_l.endswith(".pdf") and clean_url not in seen_pdfs:
+                if any(kw in path_l or kw in link_text for kw in PDF_KEYWORDS):
+                    seen_pdfs.add(clean_url)
+                    pdf_links.append(abs_url)
+                continue
             if any(path_l.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js", ".zip", ".mp4")):
                 continue
-            link_text = a.get_text(" ", strip=True).lower()[:60]
             if any(kw in path_l or kw in link_text for kw in PRIORITY_LINK_KEYWORDS):
                 seen_links.add(clean_url)
                 internal_links.append(clean_url)
@@ -284,6 +306,7 @@ def _parse_html_metadata(url: str, html: str, canonical_domain: str) -> dict:
         "text_emails": text_emails,
         "json_ld": json_ld_items,
         "internal_links": internal_links,
+        "pdf_links": pdf_links[:6],
         "social_links": social_links,
         "tech_signals": tech_signals,
         "text": text[:30000],
@@ -451,6 +474,7 @@ class HttpCrawlerAdapter(CrawlerProvider):
                         text_emails=meta["text_emails"],
                         json_ld=meta["json_ld"],
                         internal_links=meta["internal_links"],
+                        pdf_links=meta.get("pdf_links", []),
                         social_links=meta["social_links"],
                         tech_signals=meta["tech_signals"],
                         meta_description=meta["meta_description"],
@@ -614,6 +638,7 @@ class FirecrawlAdapter(CrawlerProvider):
             text_emails=list(dict.fromkeys(parsed["text_emails"] + extract_emails_from_text(md))),
             json_ld=parsed["json_ld"],
             internal_links=parsed["internal_links"],
+            pdf_links=parsed.get("pdf_links", []),
             social_links=parsed["social_links"],
             tech_signals=parsed["tech_signals"],
             meta_description=metadata.get("description") or parsed["meta_description"],
@@ -766,6 +791,65 @@ async def crawl_specific_urls(
                     logs.append(f"Search follow-up crawled {page.final_url} ({len(page.mailto_emails) + len(page.text_emails)} emails)")
             except Exception as exc:
                 logs.append(f"Follow-up crawl error {url}: {type(exc).__name__}")
+    return pages, logs
+
+
+async def extract_emails_from_pdfs(
+    pdf_urls: List[str],
+    canonical_domain: str,
+    max_pdfs: int = 2,
+) -> Tuple[List[CrawledPage], List[str]]:
+    """Download & parse publicly linked relevant PDFs (press kits, bios, brochures) for contact info."""
+    pages: List[CrawledPage] = []
+    logs: List[str] = []
+    if PdfReader is None or not pdf_urls:
+        return pages, logs
+
+    async with httpx.AsyncClient(
+        headers={"User-Agent": settings.crawl_user_agent},
+        follow_redirects=True,
+        timeout=12.0,
+        verify=ssl.create_default_context(),
+    ) as client:
+        for url in list(dict.fromkeys(pdf_urls))[:max_pdfs]:
+            try:
+                resp = await client.get(url)
+                if resp.status_code != 200:
+                    continue
+                if len(resp.content) > 4 * 1024 * 1024:
+                    logs.append(f"Skipped large PDF (>4MB): {url}")
+                    continue
+                ct = resp.headers.get("content-type", "").lower()
+                if "pdf" not in ct and not resp.content[:5] == b"%PDF-":
+                    continue
+                reader = PdfReader(io.BytesIO(resp.content))
+                chunks = []
+                for pg in reader.pages[:15]:
+                    t = pg.extract_text() or ""
+                    if t:
+                        chunks.append(t)
+                full_text = "\n".join(chunks)[:25000]
+                if len(full_text) < 40:
+                    continue
+                emails = extract_emails_from_text(full_text)
+                pages.append(
+                    CrawledPage(
+                        url=url,
+                        final_url=str(resp.url),
+                        title=f"PDF: {urlparse(url).path.rsplit('/', 1)[-1]}",
+                        text=full_text,
+                        markdown=full_text,
+                        html="",
+                        http_status=resp.status_code,
+                        provider="pdf_pypdf",
+                        mailto_emails=[],
+                        text_emails=emails,
+                        content_hash=hashlib.sha256(full_text[:10000].encode("utf-8", errors="ignore")).hexdigest(),
+                    )
+                )
+                logs.append(f"Parsed PDF {url} ({len(emails)} emails)")
+            except Exception as exc:
+                logs.append(f"PDF parse error {url}: {type(exc).__name__}")
     return pages, logs
 
 

@@ -752,6 +752,19 @@ function PersonResultRow({
           <div className="text-[11px] text-zinc-500 mt-0.5">
             {person.department} · {person.seniority.replace("_", " ")}
           </div>
+          {person.quality_reason && (
+            <div
+              className={`text-[10px] mt-1 leading-snug ${
+                person.is_high_quality_contact && person.email_type === "discovered"
+                  ? "text-emerald-400/90"
+                  : person.is_role_address
+                  ? "text-amber-400/90"
+                  : "text-zinc-500"
+              }`}
+            >
+              {person.quality_reason}
+            </div>
+          )}
         </div>
       </div>
 
