@@ -42,14 +42,14 @@ class Settings(BaseSettings):
     llm_enabled: bool = True
     llm_auto_manage: bool = True
     llm_server_bin: str = r"D:\ecogpt\runtimes\llama.cpp\llama-server.exe"
-    llm_model_path: str = ""
+    llm_model_path: str = r"D:\ecogpt\models\qwen2.5-7b-instruct-gguf\Qwen2.5-7B-Instruct-Q5_K_M.gguf"
     llm_base_url: str = "http://127.0.0.1:8090/v1"
     llm_api_key: str = "local-no-key"
-    llm_model: str = "qwen2.5-3b-instruct"
-    llm_context_size: int = 4096
-    llm_gpu_layers: int = 99
+    llm_model: str = "qwen2.5-7b-instruct"
+    llm_context_size: int = 8192
+    llm_gpu_layers: int = 20
     llm_idle_unload_seconds: int = 180
-    llm_timeout_seconds: int = 60
+    llm_timeout_seconds: int = 90
     openrouter_api_key: str = ""
     openrouter_model: str = "qwen/qwen-2.5-7b-instruct"
 

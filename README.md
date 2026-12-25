@@ -35,7 +35,7 @@ Useful commands:
 ## Local Qwen LLM Lifecycle (On-Demand + Idle Unload)
 
 - Uses the pre-installed CUDA `llama-server.exe` runtime at `D:\ecogpt\runtimes\llama.cpp\llama-server.exe`.
-- Loads **`models\qwen2.5-3b-instruct-q4_k_m.gguf`** (~1.9 GB Apache-2.0, fits cleanly inside 6 GB RTX 4050 VRAM) automatically on demand when extracting company/people intelligence.
+- Loads **`D:\ecogpt\models\qwen2.5-7b-instruct-gguf\Qwen2.5-7B-Instruct-Q5_K_M.gguf`** (~5.4 GB Q5_K_M, hybrid GPU/RAM offload on RTX 4050 6 GB + 64 GB RAM with `8192` context) automatically on demand when extracting company/people intelligence.
 - **Note about `D:\ecogpt\models\Qwen3.5-9B-Base`**: that folder holds ~18 GB bf16 multimodal base safetensors (not a quantized instruct GGUF), which cannot load fast inside 6 GB VRAM via `llama-server`. You can override `LLM_MODEL_PATH` in `.env` with any instruct GGUF at any time.
 - **Automatic idle unload**: frees 100% of GPU VRAM and RAM automatically after `LLM_IDLE_UNLOAD_SECONDS=180` seconds (or immediately via **Unload LLM (Free VRAM)** in **Jobs & Health**).
 - Every lookup transparently displays a badge: **`Local Qwen LLM`**, **`OpenRouter LLM`**, or **`Heuristic fallback`**.

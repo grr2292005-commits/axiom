@@ -51,7 +51,7 @@ def discover_local_gguf_model() -> Optional[str]:
         if p.exists():
             return str(p)
 
-    # 1) Project-managed models/ directory (e.g. qwen2.5-3b-instruct-q4_k_m.gguf)
+    # 1) Project-managed models/ directory (if any instruct GGUF is placed there)
     local_models = _project_root() / "models"
     if local_models.exists():
         ggufs = sorted(local_models.rglob("*.gguf"))
