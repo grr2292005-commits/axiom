@@ -198,50 +198,93 @@ export function EvidenceDrawer({
                           )}
                         </div>
                       </div>
-                      {em.verifications.length > 0 && (
-                        <div className="mt-2.5 rounded bg-canvas/70 border border-border/60 p-2.5 text-[11px] font-mono text-zinc-400 space-y-1.5">
-                          <div className="flex flex-wrap gap-x-4 gap-y-1">
-                            <span>Syntax: {em.verifications[0].syntax_ok ? "OK" : "FAIL"}</span>
-                            <span>DNS: {em.verifications[0].dns_ok ? "OK" : "FAIL"}</span>
-                            <span>MX: {em.verifications[0].mx_ok ? "OK" : "NONE"}</span>
-                            <span>Provider: {em.verifications[0].mail_provider || "—"}</span>
-                            <span>SMTP: {em.verifications[0].smtp_status}</span>
-                            <span>Catch-all: {em.verifications[0].catch_all_status}</span>
-                            <span>Disposable: {em.verifications[0].is_disposable ? "YES" : "No"}</span>
-                            <span>SPF: {(em.verifications[0].raw_result as Record<string, unknown>)?.has_spf ? "Yes" : "No"}</span>
-                            <span>DMARC: {(em.verifications[0].raw_result as Record<string, unknown>)?.has_dmarc ? "Yes" : "No"}</span>
-                          </div>
-                          {em.verifications[0].mx_records?.length > 0 && (
-                            <div className="text-[10px] text-zinc-500 truncate">
-                              MX: {em.verifications[0].mx_records.slice(0, 3).join(", ")}
+                      {em.verifications.length > 0 && (() => {
+                        const v = em.verifications[0];
+                        const raw = (v.raw_result || {}) as Record<string, unknown>;
+                        const pg = raw.pingutil as Record<string, unknown> | null | undefined;
+                        const src = String(raw.verification_source || v.provider || "local_dns");
+                        const srcLabel =
+                          src === "pingutil"
+                            ? "Pingutil API"
+                            : src === "local_smtp+pingutil"
+                            ? "Local SMTP + Pingutil"
+                            : src === "local_smtp"
+                            ? "Local SMTP"
+                            : "Local DNS / MX";
+                        return (
+                          <div className="mt-2.5 rounded bg-canvas/70 border border-border/60 p-2.5 text-[11px] font-mono text-zinc-400 space-y-2">
+                            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-border/50">
+                              <span className="text-[10px] uppercase tracking-wider text-zinc-500">Verification Source</span>
+                              <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                                {srcLabel}
+                              </span>
                             </div>
-                          )}
-                          {Array.isArray((em.verifications[0].raw_result as Record<string, unknown>)?.verified_checks) && (
-                            <div className="flex flex-wrap gap-1 pt-1">
-                              {((em.verifications[0].raw_result as Record<string, unknown>).verified_checks as string[]).map((chk) => (
-                                <span key={chk} className="rounded bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                                  ✓ {chk}
-                                </span>
-                              ))}
+                            <div className="flex flex-wrap gap-x-4 gap-y-1">
+                              <span>Syntax: {v.syntax_ok ? "OK" : "FAIL"}</span>
+                              <span>DNS: {v.dns_ok ? "OK" : "FAIL"}</span>
+                              <span>MX: {v.mx_ok ? "OK" : "NONE"}</span>
+                              <span>Provider: {v.mail_provider || "—"}</span>
+                              <span>SMTP: {v.smtp_status}</span>
+                              <span>Catch-all: {v.catch_all_status}</span>
+                              <span>Disposable: {v.is_disposable ? "YES" : "No"}</span>
+                              <span>SPF: {raw.has_spf ? "Yes" : "No"}</span>
+                              <span>DMARC: {raw.has_dmarc ? "Yes" : "No"}</span>
                             </div>
-                          )}
-                          {Array.isArray((em.verifications[0].raw_result as Record<string, unknown>)?.unverified_checks) &&
-                            ((em.verifications[0].raw_result as Record<string, unknown>).unverified_checks as string[]).length > 0 && (
+                            {pg && (
+                              <div className="rounded border border-border/70 bg-elevated/40 p-2 space-y-1">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-[10px] uppercase tracking-wider text-zinc-400">Pingutil Result</span>
+                                  {pg.ok ? (
+                                    <span className="text-[10px] text-zinc-200">
+                                      status: <strong className="uppercase">{String(pg.status)}</strong>
+                                      {pg.score !== null && pg.score !== undefined ? ` · score: ${String(pg.score)}/100` : ""}
+                                    </span>
+                                  ) : (
+                                    <span className="text-[10px] text-amber-300">{String(pg.error || "error")}</span>
+                                  )}
+                                </div>
+                                {pg.ok ? (
+                                  <div className="text-[10px] text-zinc-400 flex flex-wrap gap-x-3 gap-y-0.5">
+                                    {Boolean(pg.reason) && <span>Reason: {String(pg.reason)}</span>}
+                                    {Boolean(pg.did_you_mean) && <span className="text-amber-300">Did you mean: {String(pg.did_you_mean)}</span>}
+                                    {Boolean(pg.cached) && <span className="text-zinc-500">cached</span>}
+                                  </div>
+                                ) : (
+                                  <div className="text-[10px] text-amber-300/90 font-sans">{String(pg.error_message || "")}</div>
+                                )}
+                              </div>
+                            )}
+                            {v.mx_records?.length > 0 && (
+                              <div className="text-[10px] text-zinc-500 truncate">
+                                MX: {v.mx_records.slice(0, 3).join(", ")}
+                              </div>
+                            )}
+                            {Array.isArray(raw.verified_checks) && (
                               <div className="flex flex-wrap gap-1 pt-0.5">
-                                {((em.verifications[0].raw_result as Record<string, unknown>).unverified_checks as string[]).map((chk) => (
+                                {(raw.verified_checks as string[]).map((chk) => (
+                                  <span key={chk} className="rounded bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                    ✓ {chk}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            {Array.isArray(raw.unverified_checks) && (raw.unverified_checks as string[]).length > 0 && (
+                              <div className="flex flex-wrap gap-1 pt-0.5">
+                                {(raw.unverified_checks as string[]).map((chk) => (
                                   <span key={chk} className="rounded bg-zinc-800 border border-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-400">
                                     — {chk}
                                   </span>
                                 ))}
                               </div>
                             )}
-                          {Boolean((em.verifications[0].raw_result as Record<string, unknown>)?.limitation) && (
-                            <div className="font-sans text-[11px] text-amber-300/90 border-t border-border/50 pt-1.5">
-                              {String((em.verifications[0].raw_result as Record<string, unknown>).limitation)}
-                            </div>
-                          )}
-                        </div>
-                      )}
+                            {Boolean(raw.limitation) && (
+                              <div className="font-sans text-[11px] text-amber-300/90 border-t border-border/50 pt-1.5">
+                                {String(raw.limitation)}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   ))}
                 </div>

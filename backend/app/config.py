@@ -60,6 +60,12 @@ class Settings(BaseSettings):
     smtp_delay_seconds: float = 0.6
     dns_timeout_seconds: int = 5
 
+    # Optional External Verifier: Pingutil (smart fallback when local SMTP is blocked/unavailable)
+    pingutil_api_key: str = ""
+    pingutil_base_url: str = "https://pingutil.com/v1/verify"
+    pingutil_always_use: bool = False
+    pingutil_timeout_seconds: int = 10
+
     # Pattern Inference (evidence-backed only: >= 1 discovered personal sample by default)
     pattern_min_support: int = 2
     allow_single_sample_inference: bool = True

@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.adapters.crawler import check_firecrawl_reachable
 from app.adapters.domain_utils import normalize_domain, normalize_person_name
 from app.adapters.llm import llm_adapter
+from app.adapters.pingutil import is_pingutil_configured
 from app.adapters.search import check_searxng_reachable, get_searxng_health
 from app.adapters.verifier import verify_email
 from app.config import settings
@@ -200,6 +201,9 @@ def _build_lookup_results(
                 "is_disposable": latest_verif.is_disposable,
                 "smtp_status": latest_verif.smtp_status,
                 "catch_all_status": latest_verif.catch_all_status,
+                "external_status": latest_verif.external_status or "",
+                "verification_source": str(raw_v.get("verification_source") or latest_verif.provider or "local_dns"),
+                "pingutil": raw_v.get("pingutil"),
                 "has_spf": bool(raw_v.get("has_spf")),
                 "has_dmarc": bool(raw_v.get("has_dmarc")),
                 "dmarc_policy": str(raw_v.get("dmarc_policy") or ""),
@@ -560,6 +564,8 @@ async def system_status():
             "research_cache_ttl_hours": settings.cache_ttl_hours,
             "github_enrich_enabled": settings.github_enrich_enabled,
             "pdf_extraction_enabled": True,
+            "pingutil_configured": is_pingutil_configured(),
+            "pingutil_always_use": settings.pingutil_always_use,
             "max_pages_per_domain": settings.crawl_max_pages_per_domain,
             "respect_robots": settings.crawl_respect_robots,
             "allow_single_sample_inference": settings.allow_single_sample_inference,
@@ -579,6 +585,17 @@ async def system_status():
 def unload_local_llm():
     was_running = llm_adapter.unload_local()
     return {"unloaded": was_running, "status": "idle_unloaded"}
+
+
+@app.patch("/api/system/settings")
+def update_runtime_settings(payload: Dict[str, Any]):
+    """Lightweight runtime toggle for optional verification behavior (never exposes secrets)."""
+    if "pingutil_always_use" in payload:
+        settings.pingutil_always_use = bool(payload["pingutil_always_use"])
+    return {
+        "pingutil_configured": is_pingutil_configured(),
+        "pingutil_always_use": settings.pingutil_always_use,
+    }
 
 
 # --- Overview Dashboard Metrics ---
@@ -1004,6 +1021,7 @@ def person_evidence(person_id: int, campaign_id: Optional[int] = None, db: Sessi
                 "is_role_address": v.is_role_address,
                 "smtp_status": v.smtp_status,
                 "catch_all_status": v.catch_all_status,
+                "external_status": v.external_status,
                 "final_status": v.final_status,
                 "provider": v.provider,
                 "raw_result": v.raw_result_json,
@@ -1275,6 +1293,10 @@ async def reverify_email(email_id: int, db: Session = Depends(get_db)):
         "mx_ok": vr.mx_ok,
         "smtp_status": vr.smtp_status,
         "catch_all_status": vr.catch_all_status,
+        "external_status": vr.external_status,
+        "verification_source": vr.provider,
+        "pingutil": (vr.raw_result or {}).get("pingutil"),
+        "limitation": (vr.raw_result or {}).get("limitation", ""),
     }
 
 

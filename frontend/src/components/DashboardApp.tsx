@@ -585,7 +585,7 @@ export function DashboardApp() {
                       </button>
                     )}
                   </div>
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                  <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
                     <DiagPill label="Database" value={system.database} />
                     <DiagPill label="Crawler (3002)" value={system.crawler_default} />
                     <DiagPill
@@ -601,6 +601,16 @@ export function DashboardApp() {
                       }
                     />
                     <DiagPill
+                      label="Pingutil Verifier"
+                      value={
+                        system.extras?.pingutil_configured
+                          ? system.extras?.pingutil_always_use
+                            ? "Always on"
+                            : "Smart fallback"
+                          : "Optional (no key)"
+                      }
+                    />
+                    <DiagPill
                       label="Local LLM (8090)"
                       value={
                         system.extras?.llm_state === "loaded"
@@ -611,6 +621,24 @@ export function DashboardApp() {
                       }
                     />
                   </div>
+                  {Boolean(system.extras?.pingutil_configured) && (
+                    <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer pt-1">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(system.extras?.pingutil_always_use)}
+                        onChange={async (e) => {
+                          await apiFetch("/api/system/settings", {
+                            method: "PATCH",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ pingutil_always_use: e.target.checked }),
+                          });
+                          loadAll(activeCampaignId);
+                        }}
+                        className="rounded border-zinc-700 bg-canvas accent-indigo-500"
+                      />
+                      Always run Pingutil even when local SMTP succeeds
+                    </label>
+                  )}
                   {system.notes.length > 0 && (
                     <ul className="space-y-1 text-xs text-zinc-400 list-disc list-inside pt-1">
                       {system.notes.map((n, i) => (

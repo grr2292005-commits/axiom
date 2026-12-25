@@ -797,8 +797,23 @@ function PersonResultRow({
             </div>
             {person.verification_detail && (
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] font-mono text-zinc-500">
+                <span className="text-zinc-400">
+                  {person.verification_detail.verification_source === "pingutil"
+                    ? "via Pingutil"
+                    : person.verification_detail.verification_source === "local_smtp+pingutil"
+                    ? "via SMTP+Pingutil"
+                    : person.verification_detail.verification_source === "local_smtp"
+                    ? "via SMTP"
+                    : "via DNS/MX"}
+                </span>
                 <span>{person.verification_detail.mx_ok ? `MX: ${person.verification_detail.mail_provider || "OK"}` : "No MX"}</span>
-                <span>SMTP: {person.verification_detail.smtp_status}</span>
+                {person.verification_detail.pingutil?.ok && person.verification_detail.pingutil.score !== undefined && person.verification_detail.pingutil.score !== null ? (
+                  <span className="text-indigo-300">
+                    Pingutil: {person.verification_detail.pingutil.score}/100{person.verification_detail.pingutil.reason ? ` (${person.verification_detail.pingutil.reason})` : ""}
+                  </span>
+                ) : (
+                  <span>SMTP: {person.verification_detail.smtp_status}</span>
+                )}
                 {person.verification_detail.catch_all_status !== "not_checked" && (
                   <span>Catch-all: {person.verification_detail.catch_all_status}</span>
                 )}

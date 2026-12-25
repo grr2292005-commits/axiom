@@ -188,6 +188,7 @@ export interface PersonEvidence {
       is_role_address: boolean;
       smtp_status: string;
       catch_all_status: string;
+      external_status?: string;
       final_status: string;
       provider: string;
       raw_result: Record<string, unknown>;
@@ -298,6 +299,19 @@ export interface LookupPerson {
     is_disposable: boolean;
     smtp_status: string;
     catch_all_status: string;
+    external_status?: string;
+    verification_source?: string;
+    pingutil?: {
+      ok: boolean;
+      source: string;
+      status?: string;
+      reason?: string;
+      score?: number | null;
+      did_you_mean?: string | null;
+      cached?: boolean;
+      error?: string;
+      error_message?: string;
+    } | null;
     has_spf: boolean;
     has_dmarc: boolean;
     dmarc_policy?: string;

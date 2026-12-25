@@ -153,3 +153,147 @@ def test_search_cache_roundtrip():
     res, prov = hit
     assert prov == "searxng"
     assert res[0].url == "https://example.org"
+
+
+def test_pingutil_missing_key_graceful():
+    import asyncio
+    from app.adapters import pingutil
+    from app.config import settings
+
+    old = settings.pingutil_api_key
+    settings.pingutil_api_key = ""
+    pingutil.clear_pingutil_state()
+    try:
+        assert pingutil.is_pingutil_configured() is False
+        assert asyncio.run(pingutil.verify_with_pingutil("jane@example.org")) is None
+    finally:
+        settings.pingutil_api_key = old
+
+
+def test_pingutil_fallback_statuses_and_role_cap(monkeypatch):
+    import asyncio
+    from app.adapters import pingutil, verifier
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "pingutil_api_key", "test-key-never-real")
+    monkeypatch.setattr(settings, "pingutil_always_use", False)
+    monkeypatch.setattr(verifier, "_resolve_dns_and_mx", lambda _d: (True, True, False, ["aspmx.l.google.com"], True, True, "reject", "v=spf1", ""))
+    monkeypatch.setattr(verifier, "_smtp_rcpt_probe", lambda _e, _mx: ("blocked", "unknown", {"reason": "port_25_blocked"}))
+
+    async def fake_valid(_e):
+        return pingutil.PingutilResult(
+            ok=True, status="valid", reason="mailbox_exists", score=95,
+            checks={"syntax": True, "disposable": False, "role_based": False, "has_mx": True, "mailbox": "exists", "catch_all": False},
+        )
+
+    async def fake_catch_all(_e):
+        return pingutil.PingutilResult(
+            ok=True, status="risky", reason="accept_all", score=65,
+            checks={"syntax": True, "disposable": False, "role_based": False, "has_mx": True, "catch_all": True},
+        )
+
+    async def fake_invalid(_e):
+        return pingutil.PingutilResult(
+            ok=True, status="invalid", reason="mailbox_not_found", score=5,
+            checks={"syntax": True, "disposable": False, "role_based": False, "has_mx": True, "mailbox": "not_found", "catch_all": False},
+        )
+
+    async def fake_unknown(_e):
+        return pingutil.PingutilResult(
+            ok=True, status="unknown", reason="greylisted", score=50,
+            checks={"syntax": True, "disposable": False, "role_based": False, "has_mx": True},
+        )
+
+    # 1) Valid personal discovered
+    monkeypatch.setattr(verifier, "verify_with_pingutil", fake_valid)
+    r_valid = asyncio.run(verifier.verify_email("jane@acme.io", "discovered"))
+    assert r_valid.final_status == "valid_looking"
+    assert r_valid.provider == "pingutil"
+    assert r_valid.contact_confidence == 95.0
+    assert r_valid.raw_result["pingutil"]["reason"] == "mailbox_exists"
+
+    # 2) Valid role address MUST still be capped <= 32
+    r_role = asyncio.run(verifier.verify_email("info@acme.io", "discovered"))
+    assert r_role.is_role_address is True
+    assert r_role.contact_confidence <= 32.0
+
+    # 3) Catch-all / risky honestly flagged (not valid_looking)
+    monkeypatch.setattr(verifier, "verify_with_pingutil", fake_catch_all)
+    r_ca = asyncio.run(verifier.verify_email("jane@acme.io", "discovered"))
+    assert r_ca.final_status == "catch_all"
+    assert r_ca.contact_confidence <= 56.0
+
+    # 4) Invalid overrides blocked SMTP optimistic fallback
+    monkeypatch.setattr(verifier, "verify_with_pingutil", fake_invalid)
+    r_inv = asyncio.run(verifier.verify_email("bad@acme.io", "inferred"))
+    assert r_inv.final_status == "invalid"
+    assert r_inv.contact_confidence <= 12.0
+
+    # 5) Unknown stays honest unknown (never marked fully verified)
+    monkeypatch.setattr(verifier, "verify_with_pingutil", fake_unknown)
+    r_unk = asyncio.run(verifier.verify_email("maybe@acme.io", "discovered"))
+    assert r_unk.final_status == "unknown"
+
+
+def test_strong_local_smtp_not_overwritten_by_pingutil(monkeypatch):
+    import asyncio
+    from app.adapters import pingutil, verifier
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "pingutil_api_key", "test-key-never-real")
+    monkeypatch.setattr(settings, "pingutil_always_use", False)
+    monkeypatch.setattr(verifier, "_resolve_dns_and_mx", lambda _d: (True, True, False, ["mx.acme.io"], True, True, "reject", "v=spf1", ""))
+    monkeypatch.setattr(verifier, "_smtp_rcpt_probe", lambda _e, _mx: ("accepted", "no", {"rcpt_code": 250}))
+
+    called = {"count": 0}
+
+    async def should_not_be_called(_e):
+        called["count"] += 1
+        return pingutil.PingutilResult(ok=True, status="unknown", score=50)
+
+    monkeypatch.setattr(verifier, "verify_with_pingutil", should_not_be_called)
+    res = asyncio.run(verifier.verify_email("jane@acme.io", "discovered"))
+    assert res.final_status == "valid_looking"
+    assert res.provider == "local_smtp"
+    assert called["count"] == 0
+
+
+def test_pingutil_rate_limit_and_auth_error_handling(monkeypatch):
+    import asyncio, httpx
+    from app.adapters import pingutil
+    from app.config import settings
+
+    pingutil.clear_pingutil_state()
+    monkeypatch.setattr(settings, "pingutil_api_key", "test-key-never-real")
+
+    class FakeResp:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+        def json(self):
+            return self._body
+
+    class FakeClient:
+        resp_queue = []
+        def __init__(self, *a, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def post(self, *a, **kw):
+            return FakeClient.resp_queue.pop(0)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    # 401 auth error
+    FakeClient.resp_queue = [FakeResp(401, {"error": "unauthorized", "message": "Invalid API key"})]
+    r401 = asyncio.run(pingutil.verify_with_pingutil("a@acme.io"))
+    assert r401.ok is False and r401.error == "auth_error"
+
+    # 429 rate limit activates cooldown
+    FakeClient.resp_queue = [FakeResp(429, {"error": "quota_exceeded", "message": "Daily limit reached", "retry_after_seconds": 120})]
+    r429 = asyncio.run(pingutil.verify_with_pingutil("b@acme.io"))
+    assert r429.ok is False and r429.error == "rate_limited"
+
+    # Subsequent call hits cooldown without touching network
+    r_cool = asyncio.run(pingutil.verify_with_pingutil("c@acme.io"))
+    assert r_cool.ok is False and r_cool.error == "rate_limited"
+    pingutil.clear_pingutil_state()

@@ -12,6 +12,7 @@ from typing import Dict, List, Tuple
 import dns.resolver
 
 from app.adapters.domain_utils import is_role_address
+from app.adapters.pingutil import is_pingutil_configured, verify_with_pingutil
 from app.config import settings
 
 # Curated disposable/temporary email domains (versioned locally)
@@ -313,50 +314,146 @@ async def verify_email(email: str, classification: str = "discovered") -> Verifi
         if catch_all_status in ("yes", "no"):
             verified_checks.append("Catch-all probe")
 
-    if smtp_status in ("skipped", "blocked"):
+    if smtp_status in ("skipped", "blocked", "unknown"):
         unverified_checks.append("SMTP mailbox probe (port 25 blocked on this laptop)")
         unverified_checks.append("Live catch-all detection (requires port 25)")
 
-    # Honest composite deliverability score (0..100) using available signals
+    # Determine if local SMTP already produced strong, definitive mailbox evidence
+    strong_local_evidence = (
+        (smtp_status == "accepted" and catch_all_status == "no")
+        or smtp_status == "rejected"
+        or is_null_mx
+        or not dns_ok
+    )
+
+    # Smart Pingutil fallback: run when local SMTP is blocked/skipped/inconclusive,
+    # OR when user explicitly enables PINGUTIL_ALWAYS_USE=true.
+    pingutil_res = None
+    external_status = ""
+    pingutil_payload: Dict = {}
+    should_call_pingutil = is_pingutil_configured() and not is_null_mx and dns_ok and (
+        settings.pingutil_always_use or not strong_local_evidence
+    )
+    if should_call_pingutil:
+        pingutil_res = await verify_with_pingutil(addr)
+        if pingutil_res is not None:
+            if pingutil_res.ok:
+                external_status = f"pingutil:{pingutil_res.status}"
+                pingutil_payload = {
+                    "ok": True,
+                    "source": "pingutil",
+                    "status": pingutil_res.status,
+                    "reason": pingutil_res.reason,
+                    "score": pingutil_res.score,
+                    "did_you_mean": pingutil_res.did_you_mean,
+                    "checks": pingutil_res.checks,
+                    "mx_host": pingutil_res.mx_host,
+                    "smtp": pingutil_res.smtp,
+                    "cached": pingutil_res.cached,
+                    "checked_at": pingutil_res.checked_at,
+                }
+                # Enrich disposable / role flags conservatively (OR — never erase a local flag)
+                if pingutil_res.checks.get("disposable"):
+                    disposable = True
+                if pingutil_res.checks.get("role_based"):
+                    role_addr = True
+                if pingutil_res.checks.get("catch_all") is True:
+                    catch_all_status = "yes"
+                elif pingutil_res.checks.get("catch_all") is False and catch_all_status in ("not_checked", "unknown"):
+                    catch_all_status = "no"
+                verified_checks.append(f"Pingutil ({pingutil_res.status})")
+                # Remove port-25 unverified notes only if Pingutil actually performed a mailbox/catch-all check
+                mb = str(pingutil_res.checks.get("mailbox") or "").lower()
+                if mb in ("exists", "not_found", "rejected", "invalid") or pingutil_res.status in ("valid", "invalid"):
+                    unverified_checks = [u for u in unverified_checks if "SMTP mailbox probe" not in u]
+                if isinstance(pingutil_res.checks.get("catch_all"), bool):
+                    unverified_checks = [u for u in unverified_checks if "catch-all" not in u.lower()]
+            else:
+                external_status = f"pingutil_error:{pingutil_res.error}"
+                pingutil_payload = {
+                    "ok": False,
+                    "source": "pingutil",
+                    "error": pingutil_res.error,
+                    "error_message": pingutil_res.error_message,
+                }
+
+    # Determine honest final status, deliverability score, and verification_source
+    verification_source = "local_dns"
     limitation = ""
     if is_null_mx:
         final_status = "invalid"
         score = 0.0
+        verification_source = "local_dns"
         limitation = "Domain publishes RFC 7505 Null MX and explicitly accepts no email."
     elif disposable:
         final_status = "risky"
         score = 16.0
+        verification_source = "pingutil" if (pingutil_res and pingutil_res.ok and pingutil_res.checks.get("disposable")) else "local_dns"
         limitation = "Temporary / disposable email domain detected."
     elif not dns_ok:
         final_status = "invalid"
         score = 4.0
+        verification_source = "local_dns"
         limitation = f"Domain failed DNS resolution ({dns_note or 'NXDOMAIN'})."
-    elif not mx_ok:
+    elif not mx_ok and not (pingutil_res and pingutil_res.ok and pingutil_res.checks.get("has_mx")):
         final_status = "risky"
         score = 22.0
+        verification_source = "local_dns"
         limitation = "Domain resolves, but has no MX mail-routing records."
     elif smtp_status == "rejected":
+        # Strong local SMTP rejection is never overwritten by Pingutil
         final_status = "invalid"
         score = 8.0
-        limitation = "Mail server explicitly rejected RCPT TO for this address."
-    elif catch_all_status == "yes":
-        final_status = "catch_all"
-        score = 54.0
-        limitation = "Domain is catch-all — individual mailbox existence cannot be verified via SMTP."
-    elif smtp_status == "accepted" and catch_all_status == "no":
+        verification_source = "local_smtp+pingutil" if (pingutil_res and pingutil_res.ok) else "local_smtp"
+        limitation = "Local mail server explicitly rejected RCPT TO for this address."
+    elif smtp_status == "accepted" and catch_all_status == "no" and not (pingutil_res and pingutil_res.ok and pingutil_res.status == "invalid"):
+        # Strong local SMTP acceptance on non-catch-all server takes precedence
         final_status = "valid_looking"
         score = 92.0
         if has_spf:
             score += 2.0
         if has_dmarc:
             score += 2.0
-        limitation = "Confirmed by live SMTP RCPT TO (no mail sent) on a non-catch-all server."
-    elif smtp_status == "greylisted":
+        verification_source = "local_smtp+pingutil" if (pingutil_res and pingutil_res.ok) else "local_smtp"
+        limitation = "Confirmed by live local SMTP RCPT TO (no mail sent) on a non-catch-all server."
+    elif pingutil_res is not None and pingutil_res.ok:
+        # Use Pingutil's verdict as the primary fallback signal (honestly preserving risky/unknown!)
+        verification_source = "pingutil"
+        p_score = float(pingutil_res.score) if pingutil_res.score is not None else 50.0
+        p_reason = pingutil_res.reason or pingutil_res.status
+        if pingutil_res.status == "invalid":
+            final_status = "invalid"
+            score = min(12.0, p_score)
+            limitation = f"Pingutil flagged address as invalid ({p_reason})."
+        elif pingutil_res.checks.get("catch_all") is True or "accept_all" in p_reason or "catch_all" in p_reason:
+            final_status = "catch_all"
+            score = min(56.0, p_score)
+            limitation = f"Pingutil detected catch-all / risky domain ({p_reason}); individual mailbox cannot be guaranteed."
+        elif pingutil_res.status == "risky":
+            final_status = "risky"
+            score = min(55.0, p_score)
+            limitation = f"Pingutil marked address as risky ({p_reason})."
+        elif pingutil_res.status == "valid":
+            final_status = "valid_looking"
+            score = max(72.0, min(96.0, p_score)) if classification == "discovered" else min(86.0, p_score)
+            limitation = f"Verified via Pingutil ({p_reason}, score {pingutil_res.score})."
+        else:
+            # Never pretend 'unknown' from Pingutil is fully verified!
+            final_status = "unknown"
+            score = min(52.0, p_score)
+            limitation = f"Pingutil returned inconclusive status ({p_reason})."
+    elif catch_all_status == "yes":
+        final_status = "catch_all"
+        score = 54.0
+        verification_source = "local_smtp"
+        limitation = "Domain is catch-all — individual mailbox existence cannot be verified via SMTP."
+    elif smtp_status in ("greylisted", "unknown"):
         final_status = "unknown"
-        score = 52.0
-        limitation = "Server greylisted the probe; retry later."
+        score = 50.0
+        verification_source = "local_smtp"
+        limitation = f"Local mail server returned inconclusive SMTP status ({smtp_status}); retry later or configure PINGUTIL_API_KEY."
     else:
-        # Honest laptop-mode scoring (no port 25): transparent breakdown from MX + SPF + DMARC + provenance
+        # Honest laptop-mode scoring (no port 25, no Pingutil key configured)
         final_status = "valid_looking"
         score = 58.0 if classification == "discovered" else 38.0
         if mx_ok:
@@ -369,15 +466,22 @@ async def verify_email(email: str, classification: str = "discovered") -> Verifi
             score += 5.0 if dmarc_policy in ("reject", "quarantine") else 3.0
         if len(mx_records) >= 2:
             score += 2.0
-        limitation = "Domain mail infrastructure verified (MX/DNS/SPF/DMARC), but outbound port 25 is blocked on this network — individual mailbox existence cannot be SMTP-confirmed."
+        verification_source = "local_dns"
+        limitation = "Domain mail infrastructure verified (MX/DNS/SPF/DMARC), but outbound port 25 is blocked on this network — configure PINGUTIL_API_KEY for external mailbox probing."
+        if pingutil_res is not None and not pingutil_res.ok:
+            limitation += f" (Pingutil fallback failed: {pingutil_res.error_message})"
 
-    # Strict Axiom caps
-    if classification == "inferred" and not (smtp_status == "accepted" and catch_all_status == "no"):
+    # Strict Axiom honesty rules (always apply regardless of source!)
+    if classification == "inferred" and not (
+        (smtp_status == "accepted" and catch_all_status == "no")
+        or (pingutil_res and pingutil_res.ok and pingutil_res.status == "valid" and pingutil_res.checks.get("catch_all") is not True)
+    ):
         score = min(score, 58.0)
     if role_addr:
         score = min(score, 32.0)
 
     raw_result = {
+        "verification_source": verification_source,
         "dns_note": dns_note,
         "null_mx": is_null_mx,
         "mx_count": len(mx_records),
@@ -390,6 +494,7 @@ async def verify_email(email: str, classification: str = "discovered") -> Verifi
         "unverified_checks": unverified_checks,
         "disposable_list_version": "axiom-curated-2026-12 (105+ domains)",
         "smtp": smtp_raw,
+        "pingutil": pingutil_payload or None,
         "limitation": limitation,
         "classification_at_check": classification,
     }
@@ -404,8 +509,9 @@ async def verify_email(email: str, classification: str = "discovered") -> Verifi
         is_role_address=role_addr,
         smtp_status=smtp_status,
         catch_all_status=catch_all_status,
+        external_status=external_status,
         final_status=final_status,
         contact_confidence=round(min(100.0, max(0.0, score)), 1),
-        provider="axiom_laptop_verifier_v3",
+        provider=verification_source,
         raw_result=raw_result,
     )
