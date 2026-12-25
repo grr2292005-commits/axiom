@@ -411,12 +411,19 @@ def start_lookup(
     campaign = _pick_campaign(db, payload.campaign_id)
     person_name = (payload.person_name or "").strip() or None
 
-    # Check if we already have completed/needs_review research for this domain (instant Hunter-style lookup!)
+    # Check if we already have fresh cached research within CACHE_TTL_HOURS
     if not payload.force_refresh:
         existing = db.query(Company).filter(Company.canonical_domain == domain).first()
         if existing and existing.research_status in ("complete", "needs_review"):
             src_count = db.query(func.count(Source.id)).filter(Source.company_id == existing.id).scalar() or 0
-            if src_count > 0:
+            is_fresh = True
+            if existing.last_researched_at:
+                lr = existing.last_researched_at
+                if lr.tzinfo is None:
+                    lr = lr.replace(tzinfo=timezone.utc)
+                age_hours = (datetime.now(timezone.utc) - lr).total_seconds() / 3600.0
+                is_fresh = age_hours <= max(1, settings.cache_ttl_hours)
+            if src_count > 0 and is_fresh:
                 results = _build_lookup_results(db, domain, person_name, campaign.id if campaign else None)
                 return {
                     "status": "cached",
@@ -546,8 +553,12 @@ async def system_status():
         notes=notes,
         extras={
             **llm_snap,
-            "searxng_state": sx_health.get("state") if sx_ok else "offline",
+            "searxng_state": sx_health.get("state") if sx_ok else ("fallback_serper" if settings.serper_api_key else "offline"),
             "searxng_detail": sx_health.get("detail") or "",
+            "search_cached_queries": sx_health.get("cached_queries", 0),
+            "search_cache_ttl_hours": sx_health.get("ttl_hours", settings.search_cache_ttl_hours),
+            "research_cache_ttl_hours": settings.cache_ttl_hours,
+            "github_enrich_enabled": settings.github_enrich_enabled,
             "pdf_extraction_enabled": True,
             "max_pages_per_domain": settings.crawl_max_pages_per_domain,
             "respect_robots": settings.crawl_respect_robots,

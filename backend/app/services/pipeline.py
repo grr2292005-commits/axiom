@@ -9,6 +9,7 @@ from typing import Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from app.adapters.crawler import crawl_specific_urls, extract_emails_from_pdfs, get_crawler_provider
+from app.adapters.github_enrich import enrich_from_public_github
 from app.adapters.domain_utils import (
     detect_email_pattern,
     extract_domain_from_url,
@@ -337,7 +338,7 @@ async def _process_job_async(job_id: int, run_search_enrichment: bool = False) -
                     sr_dom = extract_domain_from_url(sr.url)
                     clean_sr_url = sr.url.rstrip("/")
                     if sr_dom == canonical_domain and clean_sr_url not in already_crawled and clean_sr_url not in extra_site_urls:
-                        if not any(bad in clean_sr_url.lower() for bad in ("/blog/", "thank-you", "404", "privacy", "terms")):
+                        if not any(bad in clean_sr_url.lower() for bad in ("/blog/", "thank-you", "404", "privacy", "terms", "/login", "/signup", "/signin", "/auth/")):
                             extra_site_urls.append(clean_sr_url)
 
             if all_search_results:
@@ -391,6 +392,77 @@ async def _process_job_async(job_id: int, run_search_enrichment: bool = False) -
         comp_info, ext_people, ext_emails, ext_method = await extract_company_and_people(
             canonical_domain, pages, search_results=all_search_results
         )
+
+        # Stage 2b: Public GitHub org enrichment (corporate @domain emails & team members!)
+        gh = await enrich_from_public_github(canonical_domain, all_socials)
+        if gh:
+            logs.extend(gh.logs)
+            if not comp_info.location and gh.location:
+                comp_info.location = gh.location[:180]
+            from app.services.extractor import ExtractedEmail, ExtractedPerson
+            existing_email_set = {e.address for e in ext_emails}
+            existing_person_norms = {normalize_person_name(p.full_name) for p in ext_people}
+
+            # Persist GitHub source URLs
+            gh_urls_seen = set()
+            for gp in gh.people:
+                if gp.source_url and gp.source_url not in url_to_source and gp.source_url not in gh_urls_seen:
+                    gh_urls_seen.add(gp.source_url)
+                    gsrc = Source(
+                        company_id=company.id,
+                        url=gp.source_url,
+                        source_type="github_public",
+                        publisher_domain="github.com",
+                        page_title=f"GitHub: {gp.full_name}",
+                        crawl_provider="github_api",
+                        excerpt=gp.excerpt,
+                    )
+                    db.add(gsrc)
+                    db.flush()
+                    url_to_source[gp.source_url] = gsrc
+                norm_g = normalize_person_name(gp.full_name)
+                if norm_g and norm_g not in existing_person_norms:
+                    existing_person_norms.add(norm_g)
+                    ext_people.append(
+                        ExtractedPerson(
+                            full_name=gp.full_name,
+                            title=gp.title,
+                            source_url=gp.source_url or gh.org_url,
+                            excerpt=gp.excerpt,
+                            extraction_method="github_public",
+                            confidence=0.80 if gp.public_email else 0.70,
+                            profile_urls={"github": gp.profile_url},
+                            explicit_email=gp.public_email,
+                        )
+                    )
+            for addr, pname, src_url in gh.corporate_emails:
+                if src_url and src_url not in url_to_source:
+                    gsrc = Source(
+                        company_id=company.id,
+                        url=src_url,
+                        source_type="github_public",
+                        publisher_domain="github.com",
+                        page_title=f"GitHub corporate email: {addr}",
+                        crawl_provider="github_api",
+                        excerpt=f"Public GitHub profile/commit email for {pname or gh.org_name}",
+                    )
+                    db.add(gsrc)
+                    db.flush()
+                    url_to_source[src_url] = gsrc
+                if addr not in existing_email_set:
+                    existing_email_set.add(addr)
+                    ext_emails.append(
+                        ExtractedEmail(
+                            address=addr,
+                            source_url=src_url or gh.org_url,
+                            extraction_method="github_public",
+                            excerpt=f"Public GitHub email ({pname or gh.org_name})",
+                            associated_person_name=pname,
+                            association_note=f"Explicitly published on public GitHub ({src_url})",
+                        )
+                    )
+            db.commit()
+
         logs.append(f"Extraction ({ext_method}): {len(ext_people)} people, {len(ext_emails)} raw emails")
 
         company.name = comp_info.name

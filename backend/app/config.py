@@ -29,7 +29,14 @@ class Settings(BaseSettings):
     # Search
     searxng_url: str = ""
     serper_api_key: str = ""
-    search_max_results: int = 5
+    search_max_results: int = 8
+    search_cache_ttl_hours: int = 24
+    cache_ttl_hours: int = 24
+
+    # Public GitHub Enrichment (optional token lifts rate limit 60 -> 5000 req/hr)
+    github_enrich_enabled: bool = True
+    github_token: str = ""
+    github_max_members: int = 6
 
     # Local LLM (OpenAI-compatible: managed llama-server on port 8090, Ollama, vLLM)
     llm_enabled: bool = True

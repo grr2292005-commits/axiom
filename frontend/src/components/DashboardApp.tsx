@@ -203,7 +203,9 @@ export function DashboardApp() {
             <StatusDot
               label="Search"
               value={
-                system?.extras?.searxng_state === "rate_limited"
+                system?.extras?.searxng_state === "fallback_serper"
+                  ? "Serper fallback"
+                  : system?.extras?.searxng_state === "rate_limited"
                   ? "Throttled"
                   : system?.searxng_reachable
                   ? "SearXNG"
@@ -211,7 +213,11 @@ export function DashboardApp() {
                   ? "Serper"
                   : "Offline"
               }
-              ok={Boolean((system?.searxng_reachable && system?.extras?.searxng_state !== "rate_limited") || system?.serper_configured)}
+              ok={Boolean(
+                system?.extras?.searxng_state === "fallback_serper" ||
+                  (system?.searxng_reachable && system?.extras?.searxng_state !== "rate_limited") ||
+                  system?.serper_configured
+              )}
             />
             <StatusDot
               label="LLM"
@@ -585,10 +591,12 @@ export function DashboardApp() {
                     <DiagPill
                       label="Search (8080)"
                       value={
-                        system.extras?.searxng_state === "rate_limited"
-                          ? "SearXNG (throttled)"
+                        system.extras?.searxng_state === "fallback_serper"
+                          ? `Serper fallback (${String(system.extras?.search_cached_queries ?? 0)} cached)`
+                          : system.extras?.searxng_state === "rate_limited"
+                          ? `SearXNG throttled (${String(system.extras?.search_cached_queries ?? 0)} cached)`
                           : system.searxng_reachable
-                          ? "SearXNG live"
+                          ? `SearXNG live (${String(system.extras?.search_cached_queries ?? 0)} cached)`
                           : "Offline"
                       }
                     />

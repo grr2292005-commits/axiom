@@ -70,9 +70,15 @@ PRIORITY_PATHS = [
     "/contact.html",
     "/press",
     "/newsroom",
+    "/speakers",
+    "/interviews",
+    "/podcasts",
+    "/authors",
+    "/handbook/company/team",
     "/imprint",
     "/impressum",
     "/legal",
+    "/.well-known/security.txt",
     "/careers",
 ]
 
@@ -88,6 +94,7 @@ PRIORITY_LINK_KEYWORDS = (
     "press", "media", "newsroom", "author", "careers", "partners",
     "bio", "doctor", "provider", "therapist", "clinician", "attorney", "lawyer",
     "practitioner", "faculty", "advisor", "directory", "meet-", "profile", "member",
+    "speaker", "interview", "podcast", "imprint", "impressum", "legal", "handbook",
 )
 
 SOCIAL_PATTERNS = {

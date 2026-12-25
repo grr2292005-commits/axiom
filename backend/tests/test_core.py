@@ -131,3 +131,25 @@ def test_junk_glued_emails_rejected():
     assert is_valid_candidate_email("questions.hello@linear.app") is False
     assert is_valid_candidate_email("bu@resend.com") is True
     assert is_valid_candidate_email("jill@drjillgross.com") is True
+
+
+def test_github_corporate_email_filter():
+    from app.adapters.github_enrich import _is_corporate_email_for_domain
+
+    assert _is_corporate_email_for_domain("peer@cal.com", "cal.com") is True
+    assert _is_corporate_email_for_domain("12345+user@users.noreply.github.com", "cal.com") is False
+    assert _is_corporate_email_for_domain("dev@gmail.com", "cal.com") is False
+    assert _is_corporate_email_for_domain("other@unrelated.io", "cal.com") is False
+
+
+def test_search_cache_roundtrip():
+    from app.adapters.search import SearchResult, _cache_get, _cache_set
+
+    q = "__axiom_unit_test_cache_query__"
+    items = [SearchResult(title="Test", url="https://example.org", snippet="hello", provider="searxng")]
+    _cache_set(q, "searxng", items)
+    hit = _cache_get(q)
+    assert hit is not None
+    res, prov = hit
+    assert prov == "searxng"
+    assert res[0].url == "https://example.org"
